@@ -5,62 +5,146 @@ const llmService = require("../services/llmService");
 const freeLLMService = require("../services/freeLLMService");
 const pineconeService = require("../services/pineconeService");
 
-// Simple gibberish / meaningless input detection
+// Import libraries for text validation
+const gibberishDetector = require("gibberish-detector");
+
+// franc and bad-words are ES Modules, so we'll use dynamic import when needed
+let francModule = null;
+let badWordsModule = null;
+
+async function loadFranc() {
+  if (!francModule) {
+    try {
+      francModule = await import("franc");
+    } catch (error) {
+      console.warn("⚠️  Failed to load franc module:", error.message);
+      return null;
+    }
+  }
+  return francModule;
+}
+
+async function loadBadWords() {
+  if (!badWordsModule) {
+    try {
+      badWordsModule = await import("bad-words");
+    } catch (error) {
+      console.warn("⚠️  Failed to load bad-words module:", error.message);
+      return null;
+    }
+  }
+  return badWordsModule;
+}
+
+/**
+ * Enhanced gibberish detection using gibberish-detector library
+ * Combines library detection with fallback heuristics for better accuracy
+ */
 function isGibberish(text) {
   if (!text) return true;
 
   const trimmed = text.trim();
   if (trimmed.length === 0) return true;
 
-  // Very short non-conversational text like "hi" / "ok" is handled
-  // earlier by conversational intent detection, so here we only treat
-  // it as gibberish if it's short AND has no spaces AND no vowels.
+  // Very short text (1-2 chars) - allow common single chars like "a", "I"
   if (trimmed.length < 3) {
-    const vowels = trimmed.match(/[aeiouAEIOU]/g);
-    const hasVowel = !!vowels;
-    const hasSpace = /\s/.test(trimmed);
-    if (!hasSpace && !hasVowel) {
+    const commonShortWords = ["hi", "ok", "no", "yes", "ok", "a", "i"];
+    if (commonShortWords.includes(trimmed.toLowerCase())) {
+      return false; // Allow common short words
+    }
+    // Very short non-alphabetic or random chars
+    const alphaChars = trimmed.match(/[a-zA-Z]/g);
+    if (!alphaChars || alphaChars.length < trimmed.length * 0.5) {
       return true;
     }
   }
 
-  // Check if text is mostly non-alphabetic
+  // Use gibberish-detector library for detection
+  try {
+    const gibberishScore = gibberishDetector.detect(trimmed);
+    // Score > 50 indicates likely gibberish
+    // Lower threshold (40) for stricter detection
+    if (gibberishScore > 40) {
+      console.log(`⚠️  Gibberish detected (score: ${gibberishScore}): "${trimmed.substring(0, 50)}"`);
+      return true;
+    }
+  } catch (error) {
+    console.warn(`⚠️  Gibberish detector error: ${error.message}, using fallback`);
+    // Fallback to basic heuristics if library fails
+  }
+
+  // Fallback: Check if text is mostly non-alphabetic
   const alphaChars = trimmed.match(/[a-zA-Z]/g);
   if (!alphaChars) return true;
 
   const alphaRatio = alphaChars.length / trimmed.length;
   if (alphaRatio < 0.5) return true;
 
-  // Heuristic: if there are no spaces and the token looks like
-  // random characters (no vowels or too many consonants), treat as gibberish.
+  // Fallback: Check for random character patterns (no vowels, too many consonants)
   const hasSpace = /\s/.test(trimmed);
-  if (!hasSpace) {
+  if (!hasSpace && trimmed.length > 5) {
     const vowels = trimmed.match(/[aeiouAEIOU]/g) || [];
     const consonants = trimmed.match(/[bcdfghjklmnpqrstvwxyzBCDFGHJKLMNPQRSTVWXYZ]/g) || [];
-    if (consonants.length >= 5 && vowels.length === 0) {
+    if (consonants.length >= 8 && vowels.length === 0) {
       return true;
     }
   }
 
-  // Token-level check: if there are no meaningful words at all,
-  // treat as gibberish. "Meaningful" here is a small allowlist of
-  // English / domain keywords.
-  const normalized = normalizeText(trimmed);
-  const tokens = normalized.split(" ");
-  const meaningfulKeywords = [
-    "what", "how", "why", "when", "where",
-    "service", "services", "mobiloitte", "company",
-    "ai", "blockchain", "policy", "process",
-    "contact", "technology", "technologies", "solution", "solutions"
-  ];
-
-  const hasMeaningfulWord = tokens.some((t) => meaningfulKeywords.includes(t));
-  if (!hasMeaningfulWord && tokens.length <= 3 && !hasSpace) {
-    // Short, single-token strings with no meaningful words are likely garbage
-    return true;
-  }
-
   return false;
+}
+
+/**
+ * Detect language of the input text using franc library
+ * Returns language code (e.g., 'eng', 'hin', 'spa') or 'und' for undetected
+ * Note: This is async because franc is ES Module
+ */
+async function detectLanguage(text) {
+  if (!text || text.trim().length === 0) return 'und';
+  
+  try {
+    // franc needs at least 3 characters for reliable detection
+    if (text.trim().length < 3) return 'und';
+    
+    const franc = await loadFranc();
+    if (!franc || !franc.default) {
+      return 'und'; // Fallback if franc not loaded
+    }
+    
+    const detectedLang = franc.default(text);
+    return detectedLang || 'und';
+  } catch (error) {
+    console.warn(`⚠️  Language detection error: ${error.message}`);
+    return 'und';
+  }
+}
+
+/**
+ * Check if text contains profanity using bad-words library
+ * Returns true if profanity detected, false otherwise
+ * Note: This is async because bad-words is ES Module
+ */
+async function containsProfanity(text) {
+  if (!text || text.trim().length === 0) return false;
+  
+  try {
+    const badWords = await loadBadWords();
+    if (!badWords || !badWords.default) {
+      // Fallback: basic profanity check if module not loaded
+      const commonProfanity = ['damn', 'hell'];
+      const lowerText = text.toLowerCase();
+      return commonProfanity.some(word => lowerText.includes(word));
+    }
+    
+    const Filter = badWords.default;
+    const profanityFilter = new Filter();
+    return profanityFilter.isProfane(text);
+  } catch (error) {
+    console.warn(`⚠️  Profanity filter error: ${error.message}`);
+    // Fallback: basic profanity check
+    const commonProfanity = ['damn', 'hell'];
+    const lowerText = text.toLowerCase();
+    return commonProfanity.some(word => lowerText.includes(word));
+  }
 }
 
 /**
@@ -476,9 +560,9 @@ async function getEmployeeData(employeeId, queryType) {
  */
 async function searchDocuments(query, audience, namespace) {
   try {
-    // Step 1: Generate embedding for user query
+    // Step 1: Generate embedding for user query (use 'search_query' for Cohere)
     console.log(`🔍 Generating query embedding for: "${query.substring(0, 50)}..."`);
-    const queryEmbedding = await embeddingService.generateEmbedding(query);
+    const queryEmbedding = await embeddingService.generateEmbedding(query, 'search_query');
     
     // Step 2: Build metadata filter based on audience (PRD requirement)
     const filter = {
@@ -528,8 +612,8 @@ async function searchDocuments(query, audience, namespace) {
  */
 async function searchCSVQA(query, audience) {
   try {
-    // Generate query embedding
-    const queryEmbedding = await embeddingService.generateEmbedding(query);
+    // Generate query embedding (use 'search_query' for Cohere)
+    const queryEmbedding = await embeddingService.generateEmbedding(query, 'search_query');
     
     // Build filter
     const filter = {
@@ -614,7 +698,25 @@ async function handleMessage(req, res) {
     const userRole = authToken ? "employee" : "client"; // Simplified role detection
     const employeeId = userRole === "employee" ? "emp_12345" : null; // Mock employee ID
     
-    // Step 3: Check for conversational intents FIRST (before gibberish check)
+    // Step 3: Profanity check FIRST (before processing)
+    if (await containsProfanity(message)) {
+      console.log(`⚠️  Profanity detected in message from ${userRole}`);
+      return res.json({
+        response: "I'm here to help with professional questions about Mobiloitte. Please use appropriate language.",
+        sessionId,
+        context: { type: "profanity_detected" }
+      });
+    }
+    
+    // Step 3.5: Language detection (for analytics and future multi-language support)
+    const detectedLanguage = await detectLanguage(message);
+    if (detectedLanguage !== 'und' && detectedLanguage !== 'eng') {
+      console.log(`🌐 Detected language: ${detectedLanguage} for message: "${message.substring(0, 50)}"`);
+      // For now, we support English only, but log other languages for future support
+      // You can add multi-language support later based on this detection
+    }
+    
+    // Step 4: Check for conversational intents (before gibberish check)
     // This ensures greetings like "hi", "hello" are handled properly
     const conversationalIntent = detectConversationalIntent(message);
     if (conversationalIntent) {
@@ -622,30 +724,36 @@ async function handleMessage(req, res) {
       return res.json({
         response,
         sessionId,
-        context: { type: "conversational", intent: conversationalIntent }
+        context: { 
+          type: "conversational", 
+          intent: conversationalIntent,
+          language: detectedLanguage
+        }
       });
     }
     
-    // Step 4: Gibberish check (only for non-conversational messages)
+    // Step 5: Gibberish check (only for non-conversational messages)
     if (isGibberish(message)) {
+      console.log(`⚠️  Gibberish detected: "${message.substring(0, 50)}"`);
       return res.json({
-        response: "I’m sorry, I couldn’t understand that. Please ask a clear question about our services or company.",
-        sessionId
+        response: "I'm sorry, I couldn't understand that. Please ask a clear question about our services or company.",
+        sessionId,
+        context: { type: "gibberish", language: detectedLanguage }
       });
     }
     
-    // Step 4.5: Check if query is out-of-scope (not related to Mobiloitte)
+    // Step 6: Check if query is out-of-scope (not related to Mobiloitte)
     // Examples: "how to make maggi", "what is weather", "tell me a joke"
     const normalizedMessage = normalizeText(message);
     if (isOutOfScope(normalizedMessage)) {
       return res.json({
         response: "I'm focused on helping with questions about Mobiloitte's services, AI solutions, company information, and processes. Could you please ask something related to our company?",
         sessionId,
-        context: { type: "out_of_scope" }
+        context: { type: "out_of_scope", language: detectedLanguage }
       });
     }
     
-    // Step 5: Classify intent for informational queries
+    // Step 7: Classify intent for informational queries
     const intent = classifyIntent(message, userRole);
     
     let response = "";
@@ -775,11 +883,15 @@ async function handleMessage(req, res) {
         break;
     }
     
-    // Step 6: Return response
+    // Step 8: Return response with metadata
     return res.json({
       response,
       sessionId,
-      context // For debugging purposes
+      context: {
+        ...context,
+        language: detectedLanguage, // Include detected language for analytics
+        intent: intent
+      }
     });
     
   } catch (error) {
